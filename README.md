@@ -519,26 +519,151 @@ $ ./configure --enable-secure-renegotiation
 
 Or by defining `-DHAVE_SECURE_RENEGOTIATION`.
 
+### Socket I/O and Virtual Threads
+
+wolfJSSE selects an I/O path automatically at the first `SSLSocket` handshake.
+You can start the handshake with `startHandshake()` or by reading or writing.
+The path stays the same if you switch between platform and virtual threads.
+With `SSLEngine`, the application manages network buffers and I/O.
+
+When a TLS wrapper is closed, `autoClose=true` also closes the underlying
+`Socket`. With `autoClose=false`, it retains the socket.
+
+```text
+Without virtual threads (JDK 8-18 or 19/20 without preview)
+  +-- Usable file descriptor --------------> Native poll/select
+  +-- Layered socket without one ----------> JNI stream callbacks
+
+With virtual threads (JDK 21+ or 19/20 with --enable-preview)
+  +-- Created or accepted by wolfJSSE -----> Java selector
+  +-- Wrapped application socket
+       +-- autoClose=true -----------------> Java streams
+       +-- autoClose=false
+            +-- Plain Socket on POSIX -----> Java selector
+            +-- Plain Socket on Windows ---> Java streams
+            +-- Socket subclass -----------> Java streams
+```
+
+**Selector fallback.** Selectors require an accessible file descriptor, the
+built-in JDK selector provider, and the `jdk.net` adapter. If one is missing,
+wolfJSSE uses Java streams. For example, `--limit-modules=java.se` excludes
+`jdk.net`. Retained sockets also use streams if `F_DUPFD_CLOEXEC` cannot
+duplicate the descriptor.
+
+The handshake fails if opening the selector or registering the socket throws an
+`IOException`, or if starting the selector or watcher thread throws an `Error`.
+Switching to streams in these cases would silently drop the write timeout.
+
+A named application module may leave `jdk.net` unresolved even on a full JDK.
+To enable the selector, launch with `--add-modules jdk.net` or add
+`requires jdk.net;` to the application's `module-info.java`. Use
+`-Dwolfjsse.debug=true` to see why the selector adapter is unavailable.
+
+**Pre-read data.** With `createSocket(socket, consumed, autoClose)`, wolfJSSE
+reads from `consumed` before reading from the socket. A plain
+`ByteArrayInputStream` preserves the path above, while other input streams
+require Java streams on JDKs with virtual threads.
+
+#### Timeouts and Interruption
+
+Without virtual threads, wolfSSL waits inside JNI using
+[native poll/select](#native-file-descriptor-events) or the wrapped socket's
+streams. When virtual threads are available, wolfJSSE waits in Java so the
+carrier can run other work while a virtual thread waits.
+
+* **Java selector.** wolfSSL uses non-blocking I/O. `SO_TIMEOUT` limits each
+  wait for read or write readiness. A timed-out read can be retried, but a
+  write timeout closes the TLS connection, as does interrupting a virtual
+  thread waiting on the selector. Interrupted platform threads keep waiting.
+* **Java streams.** Native callbacks buffer encrypted data. The caller uses
+  the underlying socket's streams and flushes custom output streams after
+  writing TLS records. `SO_TIMEOUT` limits reads. Java socket streams have no
+  write timeout. Custom streams control their own timeouts and cancellation.
+  Interrupting a virtual thread in JDK socket I/O can close the underlying
+  socket even with `autoClose=false`.
+
+On a retained plain socket using streams, set `SO_TIMEOUT` on the TLS wrapper.
+While idle, wolfJSSE checks for closure after 100 ms and doubles the interval
+up to one second. The read deadline still applies, and incoming data wakes the
+reader immediately.
+
+#### Closing and Reusing Sockets
+
+Always close the TLS wrapper. Repeated closes have no effect. Finish all TLS
+I/O before reusing a retained socket. Delivery of the `close_notify` alert is
+best effort. A successful `close()` alone does not mean the peer is ready to
+switch protocols.
+
+* **Java selector.** Positive `SO_LINGER` limits alert retries. If you close
+  a retained socket directly, the peer may see a delay until wolfJSSE
+  releases the duplicate descriptor.
+* **Java streams.** Zero `SO_LINGER` skips the alert. With `autoClose=true`,
+  positive linger limits the wait for the current write and the alert. With
+  linger disabled, the limit is 100 ms. An HTTP client can cancel a handshake
+  by closing the underlying socket directly.
+* **Retained streams.** `close()` gives a plain socket reader up to 200 ms to
+  exit and restore `SO_TIMEOUT`. The last operation can send the alert after
+  `close()` returns to avoid consuming a plaintext reply. An unbounded custom
+  read can delay the alert indefinitely.
+
+Concurrent closes wait for the first caller. On retained streams, `close()`
+also waits for an active write. Virtual threads wait up to 200 ms in each case.
+Platform threads have no deadline. A stalled write on a retained stream can
+block indefinitely, even with positive linger. To cancel it, close the
+underlying socket from another thread.
+
+A concurrent `close()` returns immediately if the caller holds the TLS socket
+monitor or runs a callback the first closer needs. If a TLS callback closes
+its own socket, cleanup waits for the native call to return.
+
+For **TLS 1.3 tickets**, clients can cache a queued ticket during close on the
+selector path or a plain Java stream with `autoClose=true`. Closing a retained
+stream leaves unread bytes in place. On retained or custom streams, read
+application data to process tickets.
+
+#### Memory, Descriptors, and Threads
+
+* **Selectors** start on demand, hold no TLS record buffers and retire when
+  idle. The limit is one per four processors (minimum one, maximum eight).
+* **Retained sockets on selectors** use one extra descriptor each. On POSIX,
+  the shared non-blocking flag stays set after TLS close. One platform thread
+  per selector checks retained sockets for closure every 100 ms. A shared
+  cleanup pool, capped at the selector limit, helps release duplicates
+  without waiting for parked readers.
+* **Java streams** share a cache of up to 32 cleared ciphertext buffers, each
+  at most 17 KiB. The 544 KiB limit applies only to cached data. Active sockets
+  can allocate more. Custom streams bypass this cache. The
+  [direct buffer pool](#wolfssl-jnijsse-specific-security-properties) is
+  separate.
+* **Stream alerts** with `autoClose=true` use a shared timer to stop stalled
+  writes on plain sockets. Custom streams and plain sockets without a running
+  timer use up to eight shared daemon threads. Waiting for a sender or timer
+  startup counts toward the deadline. If no worker can send the alert, wolfJSSE
+  skips it.
+
+On JDK 9 and later, a cleaner releases the native session, selector
+registration and any duplicate descriptor if you abandon the TLS wrapper.
+
 ### Native File Descriptor Events
 
-wolfSSL JNI/JSSE internally makes several calls that operate on native
-file descriptors inside Java Socket objects. These native file descriptors
-are watched for read and write events with either `select()` or `poll()`.
+The wolfSSL JNI `setFd()` API uses native `poll()` or `select()` on every JDK.
+wolfJSSE uses this path when virtual threads are unavailable and the socket
+has a usable file descriptor.
 
-By default `poll()` will be used, unless `WOLFJNI_USE_IO_SELECT` is defined
-or added to CFLAGS when compiling the native JNI sources (e.g.
-`make CFLAGS=-DWOLFJNI_USE_IO_SELECT`).
-Windows builds will also default to using `select()` since `poll()` is not
-available there.
+To wait for I/O in Java, JNI applications can call
+`WolfSSLSession.setFdForPolling()` instead of `setFd()` before the first TLS
+operation. `supportsJavaPolling()` checks runtime support. If registration
+returns `false`, use `setFd()` or I/O callbacks. The `setFdForPolling()`
+Javadoc explains when to call `waitForIO()` and `stopPolling()`.
 
-wolfSSL JNI/JSSE does not select/poll on a large number of file descriptors
-(typically just one). Although if used in applications that make lots of
-connections, when using `select()` the `FD_ISSET` and other related macros
-result in undefined behavior when the file descriptor number is larger than
-`FD_SETSIZE` (defaults to 1024 on most systems). For this reason, `poll()` is
-used as the default descriptor monitoring function. This limit does not apply
-to Windows, where `FD_SETSIZE` is the number of sockets an `fd_set` can hold
-rather than a limit on the socket value.
+On POSIX, wolfSSL JNI defaults to `poll()`. To use `select()`, build the JNI
+library with `make CFLAGS=-DWOLFJNI_USE_IO_SELECT`. Each native wait typically
+watches one socket, but an application with many open connections can have
+high descriptor numbers. `select()` requires descriptor numbers below
+`FD_SETSIZE` (usually 1024). `poll()` avoids this limit.
+
+Windows builds use `select()`. On Windows, `FD_SETSIZE` limits how many
+sockets an `fd_set` can hold, regardless of their socket values.
 
 ### Security Property Support
 
@@ -575,9 +700,9 @@ and used by wolfSSL JNI/JSSE.
 
 | System Property | Default | To Enable | Description |
 | --- | --- | --- | --- |
-| wolfssl.readWriteByteBufferPool.disabled | "false" | "true" | Disables the read/write ByteBuffer pool |
-| wolfssl.readWriteByteBufferPool.size | 16 | Integer | Sets the read/write per-thread ByteBuffer pool size |
-| wolfssl.readWriteByteBufferPool.bufferSize | 17408 | String | Sets the read/write per-thread ByteBuffer size |
+| wolfssl.readWriteByteBufferPool.disabled | "false" | "true" | Disables the direct buffer pool |
+| wolfssl.readWriteByteBufferPool.size | 16 | Integer | Maximum direct buffers retained per pool |
+| wolfssl.readWriteByteBufferPool.bufferSize | 17408 | String | Size of each direct buffer in bytes |
 | wolfjsse.enabledCipherSuites | | String | Restricts enabled cipher suites |
 | wolfjsse.enabledSupportedCurves | | String | Restricts enabled named groups (ECC curves and PQC/hybrid groups) |
 | wolfjsse.enabledSignatureAlgorithms | | String | Restricts enabled signature algorithms |
@@ -586,36 +711,28 @@ and used by wolfSSL JNI/JSSE.
 | wolfjsse.X509KeyManager.disableCache | "false" | "true" | Disables X509KeyManager KeyStore entry caching |
 | wolfjsse.skipFIPSCAST | "false" | "true" | Skips FIPS CAST during wolfJSSE init |
 
-**wolfssl.readWriteByteBufferPool.disabled (String)** - Can be used to disable
-the static per-thread ByteBuffer pool used in com.wolfssl.WolfSSLSession
-for native JNI wolfSS\_read() and wolfSSL\_write() calls. This pool is in place
-to prevent unaligned memory access at the JNI level when using byte array
-offsets. This pool is enabled by default unless explicitly disabled by setting
-this property to "true":
+**wolfssl.readWriteByteBufferPool.disabled (String)** - Set to `true` to
+disable the direct buffer pool in `WolfSSLSession`. By default, JNI reads and
+writes use pooled buffers to avoid unaligned memory access when a byte array
+has a nonzero offset.
 
 ```
 wolfssl.readWriteByteBufferPool.disabled=true
 ```
 
-**wolfssl.readWriteByteBufferPool.size (Integer)** - Can be used to set the
-maximum per-thread ByteBuffer pool size. This is the maximum number of
-direct ByteBuffer objects that will be allocated and added to the pool. The
-pool starts at size 0, then grows as needed up to this maximum size. The
-default is 16. This should be set to a positive integer value:
+**wolfssl.readWriteByteBufferPool.size (Integer)** - Sets the maximum number
+of direct buffers each pool retains. Use a positive integer (default 16). Each
+platform thread has its own pool. Virtual threads share one pool per four
+processors (minimum one, maximum eight). Pools grow on demand.
 
 ```
 wolfssl.readWriteByteBufferPool.size=16
 ```
 
-**wolfssl.readWriteByteBufferPool.bufferSize (String)** - Can be used to set
-the size of each direct ByteBuffer in the static per-thread WolfSSLSession
-pool. This is set to 17k (17 * 1024) by default which allows for the maximum
-SSL/TLS record size of 2^14 (16k) plus some extra space for the record header
-overhead. This should be set to a positive integer value. This can be used
-to optimize performance if the size of data an application is reading/writing
-is known. If sized properly, fewer read/write loops will need to be done
-when calling native `wolfSSL_read()` and `wolfSSL_write()` inside
-com.wolfssl.WolfSSLSession read() and write() methods.
+**wolfssl.readWriteByteBufferPool.bufferSize (String)** - Sets the size of each
+direct buffer in bytes. Use a positive integer. The default of 17408 bytes
+(17 KiB) allows for a 16 KiB TLS record plus overhead. Smaller buffers may
+require more calls to `wolfSSL_read()` or `wolfSSL_write()`.
 
 ```
 wolfssl.readWriteByteBufferPool.bufferSize=17408
