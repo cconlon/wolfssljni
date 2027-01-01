@@ -435,17 +435,22 @@ public class WolfSSLImplementSSLSession extends ExtendedSSLSession {
      * Check if this session is resumable.
      *
      * Calls down to native wolfSSL_SESSION_is_resumable() with
-     * WOLFSSL_SESSION pointer.
+     * WOLFSSL_SESSION pointer. TLS 1.3 sessions also need a session ticket.
      *
      * @return true if resumable, otherwise false
      */
     protected synchronized boolean isResumable() {
         synchronized (sesPtrLock) {
-            if (WolfSSLSession.sessionIsResumable(this.sesPtr) == 1) {
-                return true;
-            } else {
+            if (WolfSSLSession.sessionIsResumable(this.sesPtr) != 1) {
                 return false;
             }
+
+            if ("TLSv1.3".equals(this.protocol) ||
+                "DTLSv1.3".equals(this.protocol)) {
+                return WolfSSLSession.sessionHasTicket(this.sesPtr);
+            }
+
+            return true;
         }
     }
 

@@ -757,7 +757,7 @@ public class WolfSSLSession {
     private native int useKeyShare(long ssl, int group);
     private native int disableExtendedMasterSecret(long ssl);
     private native int requireExtendedMasterSecret(long ssl);
-    private native int hasTicket(long session);
+    private static native int hasTicket(long session);
     private native int useClientSuites(long ssl);
     private native int interruptBlockedIO(long ssl);
     private native int getThreadsBlockedInPoll(long ssl);
@@ -2084,6 +2084,10 @@ public class WolfSSLSession {
      * <code>connect()</code> and wolfSSL will try to resume the session. If
      * the session cannot be resumed, a new fresh handshake will be
      * established.
+     * <p>
+     * The connection normally copies the session. To resume again later, call
+     * <code>getSession()</code> on the new connection, which has any new
+     * session ticket.
      *
      * @param session  pointer to the native WOLFSSL_SESSION structure used
      *                 to set the session for the SSL session object.
@@ -2149,6 +2153,12 @@ public class WolfSSLSession {
      * the session cannot be resumed, a new fresh handshake will be
      * established.
      * <p>
+     * A TLS 1.3 session needs a session ticket to resume. The server sends
+     * tickets after the handshake, so read from the connection before calling
+     * <code>getSession()</code>. On a resumed connection, this method removes
+     * the old ticket unless a new one has been read. To check for a ticket,
+     * call <code>sessionHasTicket(long session)</code>.
+     * <p>
      * <b>IMPORTANT:</b>
      * <p>
      * The pointer (WOLFSSL_SESSION) returned by this method needs to be freed
@@ -2163,6 +2173,7 @@ public class WolfSSLSession {
      *              the SSL session cache is disabled, wolfSSL doesn't have
      *              the session ID available, or mutex functions fail.
      * @see         #setSession(long)
+     * @see         #sessionHasTicket(long)
      */
     public long getSession() throws IllegalStateException {
 
@@ -2247,6 +2258,10 @@ public class WolfSSLSession {
      * takes a native pointer and has no interaction with the rest of this
      * object.
      *
+     * This method does not check for the session ticket that a TLS 1.3 session
+     * needs to resume. To check for one, call
+     * <code>sessionHasTicket(long session)</code>.
+     *
      * @param session pointer to native WOLFSSL_SESSION structure. May be
      *        obtained from getSession().
      *
@@ -2269,6 +2284,31 @@ public class WolfSSLSession {
 
         WolfSSLDebug.log(WolfSSLSession.class, WolfSSLDebug.Component.JNI,
             WolfSSLDebug.INFO, () -> "session resumable: " + ret);
+
+        return ret;
+    }
+
+    /**
+     * Check if native WOLFSSL_SESSION has a session ticket, calling native
+     * wolfSSL_SESSION_has_ticket().
+     *
+     * This method is static, so it works after the session's WOLFSSL has been
+     * freed.
+     *
+     * @param session pointer to native WOLFSSL_SESSION structure. May be
+     *        obtained from getSession().
+     *
+     * @return true if session has a ticket, otherwise false, including when
+     *         session is 0 or native wolfSSL lacks session ticket support
+     */
+    public static boolean sessionHasTicket(long session) {
+
+        final boolean ret;
+
+        ret = (session != 0) && (hasTicket(session) == WolfSSL.SSL_SUCCESS);
+
+        WolfSSLDebug.log(WolfSSLSession.class, WolfSSLDebug.Component.JNI,
+            WolfSSLDebug.INFO, () -> "session has ticket: " + ret);
 
         return ret;
     }
@@ -2507,6 +2547,10 @@ public class WolfSSLSession {
     /**
      * Check if there is a session ticket associated with this
      * WolfSSLSession (WOLFSSL_SESSION).
+     * <p>
+     * On a resumed TLS 1.3 connection, this may be the old ticket. To check
+     * for a new one, pass the result of <code>getSession()</code> to
+     * <code>sessionHasTicket(long session)</code>.
      *
      * @return true if internal session has session ticket, otherwise false
      * @throws IllegalStateException WolfSSLContext has been freed
@@ -6447,6 +6491,8 @@ public class WolfSSLSession {
      *   <li>Native wolfSSL was compiled with OPENSSL_EXTRA</li>
      *   <li>The session pointer is valid</li>
      * </ul>
+     *
+     * <p>See {@link #getSession()} for when a TLS 1.3 session can resume.
      *
      * @return byte array containing DER-encoded session data, or null if
      *         the feature is not compiled into native wolfSSL or an error

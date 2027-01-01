@@ -103,6 +103,8 @@ typedef struct SSLAppData {
 #endif
     wolfSSL_Mutex* jniSessLock;      /* WOLFSSL session lock */
     jobject* g_verifySSLCbIfaceObj;  /* Java verify callback [global ref] */
+    int gotTicket;                   /* server sent a session ticket */
+    int droppedTicket;               /* dropOldTicket() dropped a ticket */
 } SSLAppData;
 
 /* custom native fn prototypes */
@@ -331,6 +333,73 @@ static void decrementThreadPollCount(SSLAppData* appData)
 #endif
 }
 
+#if !defined(NO_WOLFSSL_CLIENT) && defined(HAVE_SESSION_TICKET)
+/* Record that the server sent a session ticket. setSessionTicketCb() replaces
+ * this callback with NativeSessionTicketCb(), which calls it. */
+static int NativeGotTicketCb(WOLFSSL* ssl, const unsigned char* ticket,
+    int ticketLen, void* ctx)
+{
+    SSLAppData* appData = (SSLAppData*)wolfSSL_get_app_data(ssl);
+    (void)ticket;
+    (void)ticketLen;
+    (void)ctx;
+
+    if (appData != NULL) {
+        appData->gotTicket = 1;
+    }
+
+    return 0;
+}
+
+/* Drop a TLS 1.3 client's session ticket if it came from an earlier
+ * connection. It does not match the new resumption secret. */
+static void dropOldTicket(WOLFSSL* ssl, SSLAppData* appData)
+{
+    int err;
+    int version = wolfSSL_version(ssl);
+    int isTls13 = (version == TLS1_3_VERSION);
+    WOLFSSL_SESSION* session = NULL;
+
+#ifdef WOLFSSL_DTLS13
+    if (version == DTLS1_3_VERSION) {
+        isTls13 = 1;
+    }
+#endif
+
+    if (!isTls13 || wolfSSL_is_server(ssl) || appData->gotTicket) {
+        return;
+    }
+
+    /* Keep the ticket until handshake finishes or fails. After a complete
+     * shutdown, error is SSL_ERROR_ZERO_RETURN until next handshake starts */
+    if (!wolfSSL_is_init_finished(ssl)) {
+        err = wolfSSL_get_error(ssl, 0);
+        if (err == SSL_ERROR_NONE || err == SSL_ERROR_WANT_READ ||
+            err == SSL_ERROR_WANT_WRITE || err == SSL_ERROR_ZERO_RETURN) {
+            return;
+        }
+    }
+
+    /* wolfSSL_get_session() does not cache the session */
+    session = wolfSSL_get1_session(ssl);
+    if (wolfSSL_SESSION_has_ticket(session)) {
+        wolfSSL_set_SessionTicket(ssl, NULL, 0);
+        appData->droppedTicket = 1;
+    }
+    wolfSSL_SESSION_free(session);
+}
+
+/* Clear the ticket flags if a complete shutdown has reset ssl for a new
+ * connection. */
+static void resetTicketState(WOLFSSL* ssl, SSLAppData* appData)
+{
+    if (!wolfSSL_is_init_finished(ssl)) {
+        appData->gotTicket = 0;
+        appData->droppedTicket = 0;
+    }
+}
+#endif /* !NO_WOLFSSL_CLIENT && HAVE_SESSION_TICKET */
+
 JNIEXPORT jlong JNICALL Java_com_wolfssl_WolfSSLSession_newSSL
   (JNIEnv* jenv, jobject jcl, jlong ctx, jboolean withIOPipe)
 {
@@ -508,6 +577,11 @@ JNIEXPORT jlong JNICALL Java_com_wolfssl_WolfSSLSession_newSSL
             wolfSSL_free((WOLFSSL*)(uintptr_t)sslPtr);
             return SSL_FAILURE;
         }
+
+    #if !defined(NO_WOLFSSL_CLIENT) && defined(HAVE_SESSION_TICKET)
+        wolfSSL_set_SessionTicket_cb((WOLFSSL*)(uintptr_t)sslPtr,
+            NativeGotTicketCb, NULL);
+    #endif
     }
 
     return sslPtr;
@@ -2137,9 +2211,19 @@ JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLSession_shutdownSSL
             break;
         }
 
+    #if !defined(NO_WOLFSSL_CLIENT) && defined(HAVE_SESSION_TICKET)
+        dropOldTicket(ssl, appData);
+    #endif
+
         ret = wolfSSL_shutdown(ssl);
         err = wolfSSL_get_error(ssl, ret);
         canProgress = shutdownCanProgress(ssl, err);
+
+    #if !defined(NO_WOLFSSL_CLIENT) && defined(HAVE_SESSION_TICKET)
+        if (ret == SSL_SUCCESS) {
+            resetTicketState(ssl, appData);
+        }
+    #endif
 
         /* release I/O lock */
         if (wc_UnLockMutex(jniSessLock) != 0) {
@@ -2238,7 +2322,17 @@ JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLSession_sendUserCanceled
         return WOLFSSL_FAILURE;
     }
 
+#if !defined(NO_WOLFSSL_CLIENT) && defined(HAVE_SESSION_TICKET)
+    dropOldTicket(ssl, appData);
+#endif
+
     ret = wolfSSL_SendUserCanceled(ssl);
+
+#if !defined(NO_WOLFSSL_CLIENT) && defined(HAVE_SESSION_TICKET)
+    if (ret == SSL_SUCCESS) {
+        resetTicketState(ssl, appData);
+    }
+#endif
 
     /* release I/O lock */
     if (wc_UnLockMutex(jniSessLock) != 0) {
@@ -2294,6 +2388,7 @@ JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLSession_setSession
 {
     WOLFSSL* ssl = (WOLFSSL*)(uintptr_t)sslPtr;
     WOLFSSL_SESSION* session = (WOLFSSL_SESSION*)(uintptr_t)sessionPtr;
+    WOLFSSL_SESSION* copy = NULL;
     wolfSSL_Mutex* jniSessLock = NULL;
     SSLAppData* appData = NULL;
     int ret = 0;
@@ -2322,8 +2417,18 @@ JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLSession_setSession
         return (jlong)0;
     }
 
+    /* A handshake can change the session, so give ssl its own copy. Share the
+     * session if native wolfSSL cannot copy it. */
+    copy = wolfSSL_SESSION_dup(session);
+    if (copy != NULL) {
+        session = copy;
+    }
+
     /* wolfSSL checks session for NULL, but not ssl */
     ret = wolfSSL_set_session(ssl, session);
+
+    /* ssl holds its own reference */
+    wolfSSL_SESSION_free(copy);
 
     if (wc_UnLockMutex(jniSessLock) != 0) {
         printf("Failed to unlock jniSessLock in setSession()");
@@ -2426,6 +2531,10 @@ JNIEXPORT jlong JNICALL Java_com_wolfssl_WolfSSLSession_get1Session
 
     /* Check if session has session ticket, checks sess for null internal */
     hasTicket = wolfSSL_SESSION_has_ticket((const WOLFSSL_SESSION*)sess);
+    if (appData->droppedTicket) {
+        /* Skip the wait for a new ticket */
+        hasTicket = 1;
+    }
 
     /* If session is not available yet, or if TLS 1.3 and we have a session
      * pointer but no session ticket yet, try peeking to get ticket */
@@ -2433,6 +2542,12 @@ JNIEXPORT jlong JNICALL Java_com_wolfssl_WolfSSLSession_get1Session
         ((sess != NULL) && (version == TLS1_3_VERSION) && (hasTicket == 0))) {
 
         do {
+            /* Stop if the connection is closed, since wolfSSL_peek() could
+             * start a new handshake */
+            if (wolfSSL_get_error(ssl, 0) == SSL_ERROR_ZERO_RETURN) {
+                break;
+            }
+
             ret = wolfSSL_peek(ssl, tmpBuf, (int)sizeof(tmpBuf));
             err = wolfSSL_get_error(ssl, ret);
 
@@ -2464,6 +2579,10 @@ JNIEXPORT jlong JNICALL Java_com_wolfssl_WolfSSLSession_get1Session
             }
         } while (err == SSL_ERROR_WANT_READ);
     }
+
+#if !defined(NO_WOLFSSL_CLIENT) && defined(HAVE_SESSION_TICKET)
+    dropOldTicket(ssl, appData);
+#endif
 
     /* Call wolfSSL_get1_session() to increase the ref count of the internal
      * WOLFSSL_SESSION struct. This is needed in all build option cases,
@@ -6669,6 +6788,8 @@ int NativeSessionTicketCb(WOLFSSL* ssl, const unsigned char* ticket,
         return BAD_FUNC_ARG;
     }
 
+    NativeGotTicketCb(ssl, ticket, ticketLen, ctx);
+
     /* get JavaEnv from JavaVM */
     vmret = (int)((*g_vm)->GetEnv(g_vm, (void**) &jenv, JNI_VERSION_1_6));
     if (vmret == JNI_EDETACHED) {
@@ -6939,7 +7060,7 @@ JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLSession_requireExtendedMasterSecr
 }
 
 JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLSession_hasTicket
-  (JNIEnv* jenv, jobject jcl, jlong sessionPtr)
+  (JNIEnv* jenv, jclass jcl, jlong sessionPtr)
 {
 #if !defined(NO_SESSION_CACHE) && \
     (defined(OPENSSL_EXTRA) || defined(HAVE_EXT_CACHE))

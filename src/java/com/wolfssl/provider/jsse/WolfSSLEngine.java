@@ -123,6 +123,10 @@ public class WolfSSLEngine extends SSLEngine {
      * SessionTicketCB callback */
     private int sessionTicketCount = 0;
 
+    /* sessionTicketCount when unwrap() last tried to save the session, or -1.
+     * unwrap() tries again only after a new ticket. */
+    private int lastSaveTicketCount = -1;
+
     /* client/server mode has been set */
     private boolean clientModeSet = false;
 
@@ -1744,7 +1748,11 @@ public class WolfSSLEngine extends SSLEngine {
                         synchronized (ioLock) {
                             if (this.handshakeFinished &&
                                 (ssl.getError(0) == 0) &&
-                                !this.sessionStored) {
+                                !this.sessionStored &&
+                                (this.sessionTicketCount !=
+                                    this.lastSaveTicketCount)) {
+                                this.lastSaveTicketCount =
+                                    this.sessionTicketCount;
                                 WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
                                     () -> "calling engineHelper.saveSession()");
                                 int ret2 = saveSessionNoRead();

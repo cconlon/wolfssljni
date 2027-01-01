@@ -51,6 +51,7 @@ import java.security.PrivateKey;
 import java.net.InetSocketAddress;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSession;
+import javax.net.ssl.SSLSessionContext;
 import javax.net.ssl.X509KeyManager;
 import javax.net.ssl.X509ExtendedKeyManager;
 import javax.net.ssl.SSLEngine;
@@ -77,6 +78,7 @@ import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.fail;
@@ -4333,6 +4335,18 @@ public class WolfSSLEngineTest {
         }
     }
 
+    /* Run a handshake without sending application data, so the caller's first
+     * unwrap() tries to save the session. */
+    private void handshakeWithoutData(SSLEngine server, SSLEngine client)
+        throws SSLException {
+
+        server.setUseClientMode(false);
+        client.setUseClientMode(true);
+        server.beginHandshake();
+        client.beginHandshake();
+        assertEquals(0, tf.testConnection(server, client, null, null, ""));
+    }
+
     /**
      * TLS 1.3 client unwrap() with no session ticket from the server.
      * Saving the session must not read the caller's input, which made
@@ -4358,10 +4372,7 @@ public class WolfSSLEngineTest {
 
         SSLEngine server = srvCtx.createSSLEngine();
         SSLEngine client = cliCtx.createSSLEngine("localhost", 11111);
-        server.setUseClientMode(false);
-        client.setUseClientMode(true);
-        assertEquals(0, tf.testConnection(server, client, null,
-            new String[] { "TLSv1.3" }, "no ticket test"));
+        handshakeWithoutData(server, client);
 
         ByteBuffer net = ByteBuffer.allocate(
             2 * server.getSession().getPacketBufferSize());
@@ -4383,7 +4394,10 @@ public class WolfSSLEngineTest {
         assertEquals(big.length, res.bytesProduced());
         assertEquals(0, net.remaining());
 
-        /* Two records in one input buffer */
+        /* Two records in one input buffer, on a new connection */
+        server = srvCtx.createSSLEngine();
+        client = cliCtx.createSSLEngine("localhost", 11111);
+        handshakeWithoutData(server, client);
         net.clear();
         plain.clear();
         server.wrap(ByteBuffer.wrap("first".getBytes()), net);
@@ -4405,6 +4419,161 @@ public class WolfSSLEngineTest {
         assertEquals(0, tf.CloseConnection(server, client, false));
         assertTrue(client.isOutboundDone());
         assertTrue(client.isInboundDone());
+    }
+
+    /* Run a TLS 1.3 or DTLS 1.3 handshake until the client finishes, before it
+     * gets a session ticket. */
+    private static void handshakeWithoutTicket(SSLEngine client,
+        SSLEngine server) throws SSLException {
+
+        ByteBuffer empty = ByteBuffer.allocate(0);
+        ByteBuffer plain = ByteBuffer.allocate(
+            client.getSession().getApplicationBufferSize());
+        ByteBuffer cliToSer = ByteBuffer.allocate(
+            4 * client.getSession().getPacketBufferSize());
+        ByteBuffer serToCli = ByteBuffer.allocate(
+            4 * server.getSession().getPacketBufferSize());
+
+        client.beginHandshake();
+        for (int i = 0; i < 50; i++) {
+            if (client.getHandshakeStatus() == HandshakeStatus.NEED_WRAP) {
+                client.wrap(empty, cliToSer);
+            }
+            if (client.getHandshakeStatus() ==
+                    HandshakeStatus.NOT_HANDSHAKING) {
+                return;
+            }
+
+            cliToSer.flip();
+            server.unwrap(cliToSer, plain);
+            cliToSer.compact();
+            if (server.getHandshakeStatus() == HandshakeStatus.NEED_WRAP) {
+                server.wrap(empty, serToCli);
+            }
+
+            serToCli.flip();
+            client.unwrap(serToCli, plain);
+            serToCli.compact();
+        }
+        fail("client handshake did not complete");
+    }
+
+    /**
+     * unwrap() saves the session even if the ticket arrives after the first
+     * application data, as it can over DTLS.
+     */
+    @Test
+    public void testDtls13SaveSessionWithLateTicket() throws Exception {
+
+        String originalProp = Security.getProperty(
+            "wolfjsse.clientSessionCache.disabled");
+
+        Assume.assumeTrue(enabledProtocols.contains("DTLSv1.3"));
+        Assume.assumeTrue(WolfSSL.sessionTicketEnabled());
+
+        Security.setProperty("wolfjsse.clientSessionCache.disabled", "false");
+        try {
+            SSLContext dtlsCtx = tf.createSSLContext("DTLSv1.3",
+                engineProvider);
+            SSLSessionContext cache = dtlsCtx.getClientSessionContext();
+            SSLEngine client = dtlsCtx.createSSLEngine("late ticket", 11111);
+            SSLEngine server = dtlsCtx.createSSLEngine();
+            client.setUseClientMode(true);
+            server.setUseClientMode(false);
+
+            handshakeWithoutTicket(client, server);
+            ByteBuffer ticket = ByteBuffer.allocate(
+                server.getSession().getPacketBufferSize());
+            ByteBuffer data = ByteBuffer.allocate(
+                server.getSession().getPacketBufferSize());
+            ByteBuffer plain = ByteBuffer.allocate(
+                client.getSession().getApplicationBufferSize());
+
+            server.wrap(ByteBuffer.allocate(0), ticket);
+            ticket.flip();
+            assertTrue("server sent no ticket", ticket.hasRemaining());
+            server.wrap(ByteBuffer.wrap("first".getBytes()), data);
+            data.flip();
+            client.unwrap(data, plain);
+            assertFalse(cache.getIds().hasMoreElements());
+
+            /* The client acknowledges the ticket before it reads on */
+            client.unwrap(ticket, plain);
+            data.clear();
+            client.wrap(ByteBuffer.allocate(0), data);
+            data.clear();
+            server.wrap(ByteBuffer.wrap("second".getBytes()), data);
+            data.flip();
+            client.unwrap(data, plain);
+            assertEquals("firstsecond",
+                new String(plain.array(), 0, plain.position()));
+            assertTrue(cache.getIds().hasMoreElements());
+
+        } finally {
+            Security.setProperty("wolfjsse.clientSessionCache.disabled",
+                (originalProp != null) ? originalProp : "");
+        }
+    }
+
+    @Test
+    public void testTls13ResumeWithoutNewTicket() throws Exception {
+        resumeWithoutNewTicket("TLSv1.3");
+    }
+
+    @Test
+    public void testDtls13ResumeWithoutNewTicket() throws Exception {
+        resumeWithoutNewTicket("DTLSv1.3");
+    }
+
+    /**
+     * After a resumed connection gets no new session ticket, the next
+     * connection does a full handshake, and the one after that resumes.
+     */
+    private void resumeWithoutNewTicket(String protocol) throws Exception {
+
+        final boolean[] sendTicket = { true, false, true, true, true };
+        final boolean[] expectResumed = { false, true, false, true, true };
+        String originalProp = Security.getProperty(
+            "wolfjsse.clientSessionCache.disabled");
+
+        Assume.assumeTrue(enabledProtocols.contains(protocol));
+        Assume.assumeTrue(WolfSSL.sessionTicketEnabled());
+
+        Security.setProperty("wolfjsse.clientSessionCache.disabled", "false");
+        try {
+            SSLContext ctx13 = tf.createSSLContext(protocol, engineProvider);
+
+            for (int i = 0; i < sendTicket.length; i++) {
+                SSLEngine client = ctx13.createSSLEngine(
+                    "no new ticket test", 11111);
+                SSLEngine server = ctx13.createSSLEngine();
+                client.setUseClientMode(true);
+                server.setUseClientMode(false);
+
+                if (sendTicket[i]) {
+                    assertEquals("connection " + (i + 1) + " failed", 0,
+                        tf.testConnection(server, client, null, null, "hi"));
+                }
+                else {
+                    handshakeWithoutTicket(client, server);
+                }
+                assertEquals("connection " + (i + 1) + " resumed",
+                    expectResumed[i],
+                    ((WolfSSLEngine)client).sessionResumed());
+
+                /* The client saves its session on close */
+                client.closeOutbound();
+                client.wrap(ByteBuffer.allocate(0), ByteBuffer.allocate(
+                    client.getSession().getPacketBufferSize()));
+                assertEquals("connection " + (i + 1) + " session cached",
+                    sendTicket[i],
+                    ctx13.getClientSessionContext().getSession(
+                        client.getSession().getId()) != null);
+            }
+        } finally {
+            Security.setProperty("wolfjsse.clientSessionCache.disabled",
+                (originalProp != null) ? originalProp : "");
+        }
     }
 
     /* Set a System property, or clear it if value is null */

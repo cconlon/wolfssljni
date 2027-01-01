@@ -43,6 +43,8 @@ import java.net.ConnectException;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedList;
 import java.util.logging.Handler;
 import java.util.logging.Logger;
 import java.util.logging.StreamHandler;
@@ -63,6 +65,8 @@ import com.wolfssl.WolfSSLDebug;
 import com.wolfssl.WolfSSLCertificate;
 import com.wolfssl.WolfSSLContext;
 import com.wolfssl.WolfSSLException;
+import com.wolfssl.WolfSSLIORecvCallback;
+import com.wolfssl.WolfSSLIOSendCallback;
 import com.wolfssl.WolfSSLJNIException;
 import com.wolfssl.WolfSSLPskClientCallback;
 import com.wolfssl.WolfSSLPskServerCallback;
@@ -760,6 +764,461 @@ public class WolfSSLSessionTest {
             }
             if (srvSocket != null) {
                 srvSocket.close();
+            }
+            if (srvCtx != null) {
+                srvCtx.free();
+            }
+        }
+    }
+
+    /* One direction of an in-memory connection, with non-blocking reads */
+    private static class MemoryPipe
+        implements WolfSSLIORecvCallback, WolfSSLIOSendCallback {
+
+        private final LinkedList<byte[]> records = new LinkedList<byte[]>();
+
+        @Override
+        public int sendCallback(WolfSSLSession ssl, byte[] buf, int sz,
+            Object ctx) {
+
+            records.add(Arrays.copyOf(buf, sz));
+            return sz;
+        }
+
+        @Override
+        public int receiveCallback(WolfSSLSession ssl, byte[] buf, int sz,
+            Object ctx) {
+
+            if (records.isEmpty()) {
+                return WolfSSL.WOLFSSL_CBIO_ERR_WANT_READ;
+            }
+
+            byte[] record = records.remove();
+            int len = Math.min(record.length, sz);
+            System.arraycopy(record, 0, buf, 0, len);
+            if (len < record.length) {
+                records.addFirst(
+                    Arrays.copyOfRange(record, len, record.length));
+            }
+            return len;
+        }
+    }
+
+    /* Client and server connected in memory */
+    private static class MemoryConnection {
+
+        private final MemoryPipe toServer = new MemoryPipe();
+        private final MemoryPipe toClient = new MemoryPipe();
+        private final WolfSSLSession client;
+        private WolfSSLSession server;
+
+        MemoryConnection(WolfSSLContext cliCtx, WolfSSLContext srvCtx)
+            throws Exception {
+
+            client = new WolfSSLSession(cliCtx, false);
+            client.setIOSend(toServer);
+            client.setIORecv(toClient);
+            client.setUsingNonblock(1);
+            setServer(srvCtx);
+        }
+
+        /* Give the client a new server to connect to */
+        void setServer(WolfSSLContext srvCtx) throws Exception {
+            if (server != null) {
+                server.freeSSL();
+            }
+            toServer.records.clear();
+            toClient.records.clear();
+            server = new WolfSSLSession(srvCtx, false);
+            server.setIOSend(toClient);
+            server.setIORecv(toServer);
+            server.setUsingNonblock(1);
+        }
+
+        void shutdown() throws Exception {
+            client.shutdownSSL();
+            server.shutdownSSL();
+            assertEquals(WolfSSL.SSL_SUCCESS, client.shutdownSSL());
+        }
+
+        /* Resume, then read the server's close_notify. The server closes
+         * before it gets the client's Finished, so it sends no ticket. */
+        void resumeWithoutNewTicket(long session) throws Exception {
+            int ret;
+
+            client.setSession(session);
+            client.connect();
+            server.accept();
+            assertEquals(WolfSSL.SSL_SUCCESS, client.connect());
+            assertEquals(1, client.sessionReused());
+            server.shutdownSSL();
+            if (toClient.records.isEmpty()) {
+                /* During a handshake, wolfSSL after 5.9.2 sends close_notify
+                 * only this way */
+                server.sendUserCanceled();
+            }
+            ret = client.read(new byte[1], 1);
+            assertEquals(WolfSSL.SSL_ERROR_ZERO_RETURN,
+                client.getError(ret));
+        }
+
+        private boolean isDone(WolfSSLSession ssl, int ret) {
+            int err = ssl.getError(ret);
+
+            if (ret == WolfSSL.SSL_SUCCESS) {
+                return true;
+            }
+            assertTrue("handshake failed: " + err,
+                err == WolfSSL.SSL_ERROR_WANT_READ ||
+                err == WolfSSL.SSL_ERROR_WANT_WRITE);
+            return false;
+        }
+
+        /* If ticketFirst is true, reverse the server's last records, so the
+         * client gets the session ticket before the ACK. */
+        void handshake(boolean ticketFirst) throws Exception {
+            boolean clientDone = false;
+            boolean serverDone = false;
+
+            for (int i = 0; i < 30; i++) {
+                if (!clientDone) {
+                    clientDone = isDone(client, client.connect());
+                }
+                if (!serverDone) {
+                    serverDone = isDone(server, server.accept());
+                    if (serverDone && ticketFirst) {
+                        Collections.reverse(toClient.records);
+                    }
+                }
+                if (clientDone && serverDone) {
+                    return;
+                }
+            }
+            fail("handshake did not complete");
+        }
+
+        /* Read the session ticket. The server sends no application data. */
+        void readTicket() throws Exception {
+            int ret = client.read(new byte[1], 1);
+            assertEquals(WolfSSL.SSL_ERROR_WANT_READ, client.getError(ret));
+        }
+
+        void free() throws Exception {
+            client.freeSSL();
+            server.freeSSL();
+        }
+    }
+
+    /* On a resumed connection, getSession() returns no ticket until the client
+     * reads the new one. */
+    @Test
+    public void test_WolfSSLSession_getSessionWithoutNewTicket()
+        throws Exception {
+
+        long session = 0;
+        long noTicket = 0;
+        WolfSSLContext cliCtx = null;
+        WolfSSLContext srvCtx = null;
+        MemoryConnection conn = null;
+
+        Assume.assumeTrue(WolfSSL.TLSv13Enabled());
+        Assume.assumeTrue(WolfSSL.sessionTicketEnabled());
+
+        assertFalse(WolfSSLSession.sessionHasTicket(0));
+
+        try {
+            srvCtx = createAndSetupWolfSSLContext(srvCert, srvKey,
+                WolfSSL.SSL_FILETYPE_PEM, cliCert,
+                WolfSSL.TLSv1_3_ServerMethod());
+            cliCtx = createAndSetupWolfSSLContext(cliCert, cliKey,
+                WolfSSL.SSL_FILETYPE_PEM, caCert,
+                WolfSSL.TLSv1_3_ClientMethod());
+
+            conn = new MemoryConnection(cliCtx, srvCtx);
+            conn.handshake(false);
+            conn.readTicket();
+            session = conn.client.getSession();
+            assertTrue(WolfSSLSession.sessionHasTicket(session));
+            conn.free();
+
+            conn = new MemoryConnection(cliCtx, srvCtx);
+            conn.client.setSession(session);
+            conn.handshake(false);
+            assertEquals(1, conn.client.sessionReused());
+            WolfSSLSession.freeSession(session);
+            session = 0;
+
+            noTicket = conn.client.getSession();
+            assertFalse(WolfSSLSession.sessionHasTicket(noTicket));
+            WolfSSLSession.freeSession(noTicket);
+            noTicket = conn.client.getSession();
+            assertFalse(WolfSSLSession.sessionHasTicket(noTicket));
+            WolfSSLSession.freeSession(noTicket);
+            noTicket = 0;
+
+            conn.readTicket();
+            session = conn.client.getSession();
+            assertTrue(WolfSSLSession.sessionHasTicket(session));
+            conn.free();
+
+            conn = new MemoryConnection(cliCtx, srvCtx);
+            conn.client.setSession(session);
+            conn.handshake(false);
+            assertEquals(1, conn.client.sessionReused());
+            conn.free();
+
+            /* A connection leaves the session passed to it unchanged, even an
+             * expired one */
+            assertEquals(WolfSSL.SSL_SUCCESS,
+                WolfSSLSession.sessionSetTimeout(session, 0));
+            conn = new MemoryConnection(cliCtx, srvCtx);
+            conn.client.setSession(session);
+            conn.handshake(false);
+            noTicket = conn.client.getSession();
+            assertTrue(WolfSSLSession.sessionHasTicket(session));
+
+        } finally {
+            WolfSSLSession.freeSession(session);
+            WolfSSLSession.freeSession(noTicket);
+            if (conn != null) {
+                conn.free();
+            }
+            if (cliCtx != null) {
+                cliCtx.free();
+            }
+            if (srvCtx != null) {
+                srvCtx.free();
+            }
+        }
+    }
+
+    /* getSession() returns the old ticket before the handshake, but not after
+     * a fatal alert or a complete shutdown. */
+    @Test
+    public void test_WolfSSLSession_getSessionBeforeConnectAndAfterClose()
+        throws Exception {
+
+        int ret;
+        long session = 0;
+        long current = 0;
+        byte[] record = null;
+        WolfSSLContext cliCtx = null;
+        WolfSSLContext srvCtx = null;
+        MemoryConnection conn = null;
+
+        Assume.assumeTrue(WolfSSL.TLSv13Enabled());
+        Assume.assumeTrue(WolfSSL.sessionTicketEnabled());
+
+        try {
+            srvCtx = createAndSetupWolfSSLContext(srvCert, srvKey,
+                WolfSSL.SSL_FILETYPE_PEM, cliCert,
+                WolfSSL.TLSv1_3_ServerMethod());
+            cliCtx = createAndSetupWolfSSLContext(cliCert, cliKey,
+                WolfSSL.SSL_FILETYPE_PEM, caCert,
+                WolfSSL.TLSv1_3_ClientMethod());
+
+            conn = new MemoryConnection(cliCtx, srvCtx);
+            conn.handshake(false);
+            conn.readTicket();
+            session = conn.client.getSession();
+            conn.free();
+
+            conn = new MemoryConnection(cliCtx, srvCtx);
+            conn.client.setSession(session);
+            current = conn.client.getSession();
+            assertTrue(WolfSSLSession.sessionHasTicket(current));
+            WolfSSLSession.freeSession(current);
+            current = 0;
+            conn.handshake(false);
+            assertEquals(1, conn.client.sessionReused());
+
+            /* Corrupt the record that holds the new ticket */
+            record = conn.toClient.records.getFirst();
+            record[record.length - 1] ^= 1;
+            ret = conn.client.read(new byte[1], 1);
+            assertNotEquals(WolfSSL.SSL_ERROR_WANT_READ,
+                conn.client.getError(ret));
+            assertFalse("client sent no alert",
+                conn.toServer.records.isEmpty());
+
+            current = conn.client.getSession();
+            assertFalse(WolfSSLSession.sessionHasTicket(current));
+            WolfSSLSession.freeSession(current);
+            current = 0;
+            conn.free();
+
+            conn = new MemoryConnection(cliCtx, srvCtx);
+            conn.resumeWithoutNewTicket(session);
+            ret = conn.client.sendUserCanceled();
+            if (ret != WolfSSL.NOT_COMPILED_IN) {
+                assertEquals(WolfSSL.SSL_SUCCESS, ret);
+                current = conn.client.getSession();
+                assertFalse(WolfSSLSession.sessionHasTicket(current));
+                WolfSSLSession.freeSession(current);
+                current = 0;
+            }
+            conn.free();
+
+            conn = new MemoryConnection(cliCtx, srvCtx);
+            conn.resumeWithoutNewTicket(session);
+            assertEquals(WolfSSL.SSL_SUCCESS, conn.client.shutdownSSL());
+            conn.toServer.records.clear();
+            current = conn.client.getSession();
+            assertFalse(WolfSSLSession.sessionHasTicket(current));
+            assertTrue("getSession() started a handshake",
+                conn.toServer.records.isEmpty());
+            conn.free();
+
+            /* A session without a ticket leads to a full handshake */
+            conn = new MemoryConnection(cliCtx, srvCtx);
+            conn.client.setSession(current);
+            conn.handshake(false);
+            assertEquals(0, conn.client.sessionReused());
+
+        } finally {
+            WolfSSLSession.freeSession(session);
+            WolfSSLSession.freeSession(current);
+            if (conn != null) {
+                conn.free();
+            }
+            if (cliCtx != null) {
+                cliCtx.free();
+            }
+            if (srvCtx != null) {
+                srvCtx.free();
+            }
+        }
+    }
+
+    /* An object can connect again after a complete shutdown. Its last
+     * connection does not affect the ticket getSession() returns. */
+    @Test
+    public void test_WolfSSLSession_getSessionOnReusedObject()
+        throws Exception {
+
+        long session = 0;
+        long current = 0;
+        WolfSSLContext cliCtx = null;
+        WolfSSLContext srvCtx = null;
+        MemoryConnection conn = null;
+
+        Assume.assumeTrue(WolfSSL.TLSv13Enabled());
+        Assume.assumeTrue(WolfSSL.sessionTicketEnabled());
+
+        try {
+            srvCtx = createAndSetupWolfSSLContext(srvCert, srvKey,
+                WolfSSL.SSL_FILETYPE_PEM, cliCert,
+                WolfSSL.TLSv1_3_ServerMethod());
+            cliCtx = createAndSetupWolfSSLContext(cliCert, cliKey,
+                WolfSSL.SSL_FILETYPE_PEM, caCert,
+                WolfSSL.TLSv1_3_ClientMethod());
+
+            conn = new MemoryConnection(cliCtx, srvCtx);
+            conn.handshake(false);
+            conn.readTicket();
+            session = conn.client.getSession();
+            conn.shutdown();
+
+            /* The last connection got a ticket, but this one has not. write()
+             * starts the handshake. */
+            conn.setServer(srvCtx);
+            conn.client.setSession(session);
+            conn.client.write(new byte[1], 1);
+            conn.handshake(false);
+            assertEquals(1, conn.client.sessionReused());
+            current = conn.client.getSession();
+            assertFalse(WolfSSLSession.sessionHasTicket(current));
+            WolfSSLSession.freeSession(current);
+            current = 0;
+            conn.readTicket();
+            conn.shutdown();
+
+            /* The last connection got no ticket, but setSession() sets one */
+            conn.setServer(srvCtx);
+            conn.resumeWithoutNewTicket(session);
+            assertEquals(WolfSSL.SSL_SUCCESS, conn.client.shutdownSSL());
+            conn.setServer(srvCtx);
+            conn.client.setSession(session);
+            current = conn.client.getSession();
+            assertTrue(WolfSSLSession.sessionHasTicket(current));
+            conn.handshake(false);
+            assertEquals(1, conn.client.sessionReused());
+
+        } finally {
+            WolfSSLSession.freeSession(session);
+            WolfSSLSession.freeSession(current);
+            if (conn != null) {
+                conn.free();
+            }
+            if (cliCtx != null) {
+                cliCtx.free();
+            }
+            if (srvCtx != null) {
+                srvCtx.free();
+            }
+        }
+    }
+
+    /* A DTLS 1.3 client drops the old session ticket but keeps a new one, even
+     * if it arrives before the ACK that completes the handshake. */
+    @Test
+    public void test_WolfSSLSession_dtls13SessionTicket() throws Exception {
+
+        long session = 0;
+        WolfSSLContext cliCtx = null;
+        WolfSSLContext srvCtx = null;
+        MemoryConnection conn = null;
+
+        Assume.assumeTrue(WolfSSL.DTLSv13Enabled());
+        Assume.assumeTrue(WolfSSL.sessionTicketEnabled());
+
+        try {
+            srvCtx = createAndSetupWolfSSLContext(srvCert, srvKey,
+                WolfSSL.SSL_FILETYPE_PEM, cliCert,
+                WolfSSL.DTLSv1_3_ServerMethod());
+            cliCtx = createAndSetupWolfSSLContext(cliCert, cliKey,
+                WolfSSL.SSL_FILETYPE_PEM, caCert,
+                WolfSSL.DTLSv1_3_ClientMethod());
+
+            for (int i = 0; i < 3; i++) {
+                conn = new MemoryConnection(cliCtx, srvCtx);
+                if (session != 0) {
+                    conn.client.setSession(session);
+                    WolfSSLSession.freeSession(session);
+                    session = 0;
+                }
+                conn.handshake(true);
+                assertEquals("connection " + (i + 1), (i > 0) ? 1 : 0,
+                    conn.client.sessionReused());
+
+                session = conn.client.getSession();
+                assertTrue(WolfSSLSession.sessionHasTicket(session));
+                conn.free();
+                conn = null;
+            }
+
+            conn = new MemoryConnection(cliCtx, srvCtx);
+            conn.client.setSession(session);
+            WolfSSLSession.freeSession(session);
+            session = 0;
+            conn.handshake(false);
+            assertEquals(1, conn.client.sessionReused());
+            session = conn.client.getSession();
+            assertFalse(WolfSSLSession.sessionHasTicket(session));
+            WolfSSLSession.freeSession(session);
+            session = 0;
+
+            conn.readTicket();
+            session = conn.client.getSession();
+            assertTrue(WolfSSLSession.sessionHasTicket(session));
+
+        } finally {
+            WolfSSLSession.freeSession(session);
+            if (conn != null) {
+                conn.free();
+            }
+            if (cliCtx != null) {
+                cliCtx.free();
             }
             if (srvCtx != null) {
                 srvCtx.free();

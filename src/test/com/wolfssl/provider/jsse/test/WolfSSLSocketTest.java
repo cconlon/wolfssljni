@@ -4605,6 +4605,98 @@ public class WolfSSLSocketTest {
         }
     }
 
+    @Test(timeout = 60000)
+    public void testTls13ResumeAfterCloseWithoutRead() throws Exception {
+        resumeAfterCloseWithoutRead(false);
+    }
+
+    @Test(timeout = 60000)
+    public void testTls13ResumeAfterCloseWithoutReadIOCallbacks()
+        throws Exception {
+        resumeAfterCloseWithoutRead(true);
+    }
+
+    /* When a resumed TLS 1.3 client closes without reading, close() returns
+     * promptly and the next handshake succeeds. If ioCallbacks is true, the
+     * client uses a Socket without a file descriptor. */
+    private void resumeAfterCloseWithoutRead(boolean ioCallbacks)
+        throws Exception {
+
+        /* Whether the client reads data, and with it the session ticket */
+        final boolean[] readData = { true, false, true, false };
+        SSLServerSocket ss = null;
+        ExecutorService es = Executors.newCachedThreadPool();
+        String originalProp = Security.getProperty(
+            "wolfjsse.clientSessionCache.disabled");
+
+        Assume.assumeTrue(WolfSSL.TLSv13Enabled());
+        Assume.assumeTrue(WolfSSL.sessionTicketEnabled());
+
+        try {
+            Security.setProperty(
+                "wolfjsse.clientSessionCache.disabled", "false");
+            this.ctx = tf.createSSLContext("TLSv1.3", ctxProvider);
+            ss = WolfSSLTestFactory.createServerSocket(ctx, 0);
+
+            for (int i = 0; i < readData.length; i++) {
+                final boolean sendData = readData[i];
+                final String name = "connection " + (i + 1);
+                Socket sock = new Socket(InetAddress.getLoopbackAddress(),
+                    ss.getLocalPort());
+                if (ioCallbacks) {
+                    sock = new ExtendedSocket(sock);
+                }
+                final SSLSocket cs = (SSLSocket)ctx.getSocketFactory()
+                    .createSocket(sock, "localhost", ss.getLocalPort(), true);
+                final SSLSocket server = (SSLSocket)ss.accept();
+
+                try {
+                    Future<Void> serverFuture = es.submit(
+                        new Callable<Void>() {
+                            @Override
+                            public Void call() throws Exception {
+                                server.startHandshake();
+                                if (sendData) {
+                                    server.getOutputStream().write('A');
+                                }
+                                return null;
+                            }
+                        });
+                    cs.startHandshake();
+                    if (sendData) {
+                        assertEquals('A', cs.getInputStream().read());
+                    }
+                    serverFuture.get(10, TimeUnit.SECONDS);
+
+                    if (i > 0 && readData[i - 1]) {
+                        assertTrue(name + " not resumed",
+                            ((WolfSSLSocket)cs).sessionResumed());
+                    }
+
+                    /* Times out if close() blocks */
+                    es.submit(new Callable<Void>() {
+                        @Override
+                        public Void call() throws Exception {
+                            cs.close();
+                            return null;
+                        }
+                    }).get(10, TimeUnit.SECONDS);
+                } catch (SSLException e) {
+                    throw new Exception(name + " failed", e);
+                } finally {
+                    /* Close the server first to wake a blocked client */
+                    closeQuietly(server);
+                    closeQuietly(cs);
+                }
+            }
+        } finally {
+            es.shutdownNow();
+            closeQuietly(ss);
+            Security.setProperty("wolfjsse.clientSessionCache.disabled",
+                (originalProp != null) ? originalProp : "");
+        }
+    }
+
     /* Close a client SSLSocket with SO_LINGER set to linger seconds while
      * another thread is blocked in write() because the peer does not read.
      * The blocked write() must fail once the socket is closed. Returns how
